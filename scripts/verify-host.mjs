@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, writeFile, copyFile, mkdir } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile, copyFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -73,6 +73,7 @@ child.on('error', (error) => { failure = error })
 child.stdout.on('data', (chunk) => { output += chunk })
 child.stderr.on('data', (chunk) => { output += chunk })
 const deadline = Date.now() + 60_000
+let passed = false
 try {
   let address
   while (!(address = /dsh web: (http:\/\/127\.0\.0\.1:\d+\S*)/.exec(output)?.[1])) {
@@ -143,9 +144,14 @@ try {
     await new Promise(resolve => setTimeout(resolve, 100))
   }
   console.log(`host_verified: Harness ${hostVersion} boots installed archive; legacy state migrated and revocable; bundled settings RPC, authenticated status, five idle channels, unauthorized requests rejected`)
+  passed = true
 } finally {
   if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
   else child.kill('SIGTERM')
-  // Retain logs privately for failed-run diagnosis; redact the launch credential.
-  await writeFile(join(directory, 'host.log'), output.replace(/([?&]token=)[^\s&)]+/g, '$1[redacted]'))
+  if (passed) {
+    await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+  } else {
+    // Retain logs privately for failed-run diagnosis; redact the launch credential.
+    await writeFile(join(directory, 'host.log'), output.replace(/([?&]token=)[^\s&)]+/g, '$1[redacted]')).catch(() => undefined)
+  }
 }

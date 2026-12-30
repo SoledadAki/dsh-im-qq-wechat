@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -16,19 +16,21 @@ function run(command, args, cwd = directory) {
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
   return result.stdout
 }
-// Relative name: GNU tar (Git Bash) reads a drive letter like `E:` as a remote host.
-const entries = run('tar', ['-tf', basename(archive)], dirname(archive)).trim().split(/\r?\n/)
-for (const entry of entries) {
-  assert.match(entry, /^package\//)
-  assert.doesNotMatch(entry, /(?:^|\/)(?:test|src|scripts|node_modules|\.git|docs)(?:\/|$)|\.map$|\.log$|\.env/)
-}
-for (const file of ['lib/index.js', 'lib/client.js', 'sidecar/qq/main.mjs', 'sidecar/weixin/main.mjs', 'cordis.patch.yml', 'LICENSE']) {
-  assert.ok(entries.includes(`package/${file}`), `missing ${file}`)
-}
-await writeFile(join(directory, 'package.json'), JSON.stringify({ private: true, type: 'module', dependencies: { [manifest.name]: `file:${archive.replaceAll('\\', '/')}` } }))
-assert.ok(process.env.npm_execpath, 'Run with pnpm run test:package')
-run(process.execPath, [process.env.npm_execpath, 'install', '--prod', '--ignore-scripts', '--config.autoInstallPeers=true'])
-await writeFile(join(directory, 'smoke.mjs'), `
+let passed = false
+try {
+  // Relative name: GNU tar (Git Bash) reads a drive letter like `E:` as a remote host.
+  const entries = run('tar', ['-tf', basename(archive)], dirname(archive)).trim().split(/\r?\n/)
+  for (const entry of entries) {
+    assert.match(entry, /^package\//)
+    assert.doesNotMatch(entry, /(?:^|\/)(?:test|src|scripts|node_modules|\.git|docs)(?:\/|$)|\.map$|\.log$|\.env/)
+  }
+  for (const file of ['lib/index.js', 'lib/client.js', 'sidecar/qq/main.mjs', 'sidecar/weixin/main.mjs', 'cordis.patch.yml', 'LICENSE']) {
+    assert.ok(entries.includes(`package/${file}`), `missing ${file}`)
+  }
+  await writeFile(join(directory, 'package.json'), JSON.stringify({ private: true, type: 'module', dependencies: { [manifest.name]: `file:${archive.replaceAll('\\', '/')}` } }))
+  assert.ok(process.env.npm_execpath, 'Run with pnpm run test:package')
+  run(process.execPath, [process.env.npm_execpath, 'install', '--prod', '--ignore-scripts', '--config.autoInstallPeers=true'])
+  await writeFile(join(directory, 'smoke.mjs'), `
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -50,5 +52,9 @@ for (const channel of ['qq', 'weixin']) {
 }
 console.log('installed_package_ok: host import, client registration, QQ/WeChat sidecars; no install scripts')
 `)
-console.log(run(process.execPath, ['smoke.mjs']).trim())
-console.log(`package_verified: ${entries.length} files; isolated consumer: ${directory}`)
+  console.log(run(process.execPath, ['smoke.mjs']).trim())
+  console.log(`package_verified: ${entries.length} files`)
+  passed = true
+} finally {
+  if (passed) await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+}

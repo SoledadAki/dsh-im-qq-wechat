@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.1
+
+### 修复与可靠性
+
+- **修复并发启动竞态**：补全飞书、企业微信、Telegram 适配器 `start()` 缺失的 `if (this.starting) return this.starting` 守卫，并为 QQ / 微信 `SidecarChannelAdapter.start()` 增加同款并发去重与 generation 守卫，避免重复建连与重复消费消息。
+- **修复企业微信取消扫码绑定**：`cancelBinding()` 现在会立即中止后台二维码轮询并清理 `qrDataUrl`，同时清理残留的不可达死代码；飞书 `cancelBinding()` 取消扫码时不再残留孤立配对码。
+- **修复 QQ / 微信空闲态误报已连接**：`SidecarChannelAdapter` 在凭据缺失、保存失败或取消绑定后不再将 `state: 'idle'` 标为 `connected: true`；`gateway.ready` / `monitor.ready` 在主动断开后不再回写连接状态，重连成功后会自动清除旧的错误提示。
+- **新增飞书与企业微信入站消息去重**：基于有界去重集合拦截 WebSocket 至少一次投递导致的重复事件，防止同一条消息触发重复 Agent 回合。
+- **修复被动回复关联（`replyToId`）**：控制命令、入站异常处理、超时提示与回合报错回复现在均携带原消息 `extId`，避免消耗 QQ 主动消息配额、保留微信 `context_token` 并保持群聊回复引用。
+- **修复 `settingsCache` 写入一致性与会话切换**：所有 `settingsScope.update` 改为落盘成功后才更新内存缓存；RPC 分发统一等待 `settingsReady` 避免竞态；`/use` 切换后正确登记 `ownerBySession` 并释放空闲旧 Agent；`/model <名称>` 现支持跨 Provider 唯一短名匹配；超时回调标记 `tracked.done` 并以可读时长显示。
+- **增强跨平台工作区路径脱敏**：抽出独立的 `redactWorkspacePaths`，Windows 盘符路径自动覆盖正反斜杠、大小写及 WSL `/mnt/<drive>` 形式。
+
+### 体验与界面优化
+
+- **单条审批快捷回复与问答格式提示**：仅 1 条待审核请求时可直接回复 `/同意` 或 `/拒绝`（无需手打 8 位编号）；多条待审时自动列出编号引导；`/answer` 答案数量不匹配时发送格式示例而非静默丢弃。QQ / 微信复用统一 `ChannelInteractions` 状态机，消除重复实现并修复问题标题缺失 `#` 的不一致。
+- **Web 设置面板升级**：飞书手动接入新增 **飞书中国版 / Lark 国际版** 区域选择；配对码支持一键复制；解绑按钮加入二次确认防误触；表单支持回车提交与空值禁用；展示通道能力标签、已连接计数与主题兼容样式变量。
+
+### 工程、安全与文档
+
+- 升级直接依赖：`@larksuiteoapi/node-sdk` 1.78.0、`js-yaml` 5.6.2，以及开发依赖 `@types/node` 22.20.8、`tsx` 4.23.x、`typescript` 7.1.2。
+- 通过 `pnpm-workspace.yaml` overrides 升级 `axios`、`cross-spawn`、`ws`、`protobufjs`、`semver` 至安全版本，`pnpm audit` 清零。
+- 校验脚本 `verify-package`、`verify-host` 与 `state-store` 测试执行成功后自动清理临时目录（失败时仍保留日志用于排障）。
+- 按标准 GitHub 规范重写 `README.md`，新增英文版 `README.en.md` 与 GitHub Issue / PR 模板，同步更新 `THIRD_PARTY_NOTICES.md` 与 `docs/OPERATIONS.md`。
+
 ## 0.6.0
 
 ### 兼容性（破坏性）

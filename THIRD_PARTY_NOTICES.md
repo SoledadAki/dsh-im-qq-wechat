@@ -23,7 +23,7 @@ The Feishu CardKit streaming flow, Telegram Bot API transport patterns, and edit
 
 ## Lark OpenAPI Node SDK
 
-This project depends on `@larksuiteoapi/node-sdk` 1.73.0.
+This project depends on `@larksuiteoapi/node-sdk` 1.78.0.
 
 - Source: https://github.com/larksuite/node-sdk
 - License: MIT

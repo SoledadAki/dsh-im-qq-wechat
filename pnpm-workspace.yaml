@@ -7,7 +7,11 @@ fetchTimeout: 300000
 fetchRetries: 5
 overrides:
   js-yaml@^4.1.0: 4.3.2
-  axios@^1: ^1.21.0
+  axios@^1: ^1.22.0
+  cross-spawn@^7: ^7.1.1
+  ws@^8: ^8.23.0
+  protobufjs@^7: ^7.6.6
+  semver@^7: ^7.8.6
   follow-redirects@^1: ^1.16.2
   fflate@^0.8: ^0.8.3
   fast-uri@^3: ^3.1.9
@@ -31,3 +35,5 @@ allowBuilds:
   "@google/genai": false
   koffi: true
   node-pty: true
+minimumReleaseAgeExclude:
+  - tsx@4.23.18

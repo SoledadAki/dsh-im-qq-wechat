@@ -7,7 +7,7 @@
 从 GitHub Release 下载预构建安装包，在下载目录运行：
 
 ```sh
-dsh plugin --profile web add ./dsh-im-qq-wechat-0.6.0.tgz
+dsh plugin --profile web add ./dsh-im-qq-wechat-0.6.1.tgz
 dsh --profile web
 ```
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -38,27 +38,36 @@ test('state scope maps the 0.1 channels key onto the channelState config field',
 
 test('legacy settings.yaml section is imported once, from the renamed file too', async () => {
   const home = await mkdtemp(join(tmpdir(), 'qq-weixin-state-'))
-  await writeFile(join(home, 'settings.yaml.imported'), [
-    'qq-weixin:',
-    '  bindings: {feishu:owner: s1}',
-    "  channels: {feishu: '{\"ownerUserId\":\"owner\"}'}",
-    '  bogus: [1, 2]',
-    'other: {x: 1}',
-  ].join('\n'))
-  const { store, calls, scope } = fakeHost()
-  const logs: string[] = []
-  const logger = { info: (msg: string) => logs.push(msg), warn: (msg: string) => logs.push(msg) }
-  await migrateLegacyState(scope, home, logger)
-  assert.deepEqual(store, { bindings: { 'feishu:owner': 's1' }, channelState: { feishu: '{"ownerUserId":"owner"}' } })
-  assert.match(logs[0]!, /settings\.yaml\.imported/)
-  await migrateLegacyState(scope, home, logger)
-  assert.equal(calls.length, 1, 'existing state must never be overwritten')
+  try {
+    await writeFile(join(home, 'settings.yaml.imported'), [
+      'qq-weixin:',
+      '  bindings: {feishu:owner: s1}',
+      "  channels: {feishu: '{\"ownerUserId\":\"owner\"}'}",
+      '  bogus: [1, 2]',
+      'other: {x: 1}',
+    ].join('\n'))
+    const { store, calls, scope } = fakeHost()
+    const logs: string[] = []
+    const logger = { info: (msg: string) => logs.push(msg), warn: (msg: string) => logs.push(msg) }
+    await migrateLegacyState(scope, home, logger)
+    assert.deepEqual(store, { bindings: { 'feishu:owner': 's1' }, channelState: { feishu: '{"ownerUserId":"owner"}' } })
+    assert.match(logs[0]!, /settings\.yaml\.imported/)
+    await migrateLegacyState(scope, home, logger)
+    assert.equal(calls.length, 1, 'existing state must never be overwritten')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
 })
 
 test('migration is a no-op without a profile home or legacy file', async () => {
-  const { calls, scope } = fakeHost()
-  const logger = { info() {}, warn() {} }
-  await migrateLegacyState(scope, undefined, logger)
-  await migrateLegacyState(scope, await mkdtemp(join(tmpdir(), 'qq-weixin-empty-')), logger)
-  assert.equal(calls.length, 0)
+  const emptyHome = await mkdtemp(join(tmpdir(), 'qq-weixin-empty-'))
+  try {
+    const { calls, scope } = fakeHost()
+    const logger = { info() {}, warn() {} }
+    await migrateLegacyState(scope, undefined, logger)
+    await migrateLegacyState(scope, emptyHome, logger)
+    assert.equal(calls.length, 0)
+  } finally {
+    await rm(emptyHome, { recursive: true, force: true })
+  }
 })
