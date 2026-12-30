@@ -9,7 +9,7 @@ import type {
   ChannelStatus,
   InboundTextMessage,
 } from './channel.js'
-import { rememberBounded } from './channel.js'
+import { rememberBounded, rememberUnique } from './channel.js'
 import { ChannelInteractions } from './channel-interactions.js'
 import { unsetCredentialBestEffort } from './credentials.js'
 import { splitMessageTextByBytes } from './editable-stream.js'
@@ -45,6 +45,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
   private readonly listeners = new Set<(message: InboundTextMessage) => void>()
   private readonly targets = new Map<string, WsFrame<TextMessage>>()
   private readonly lastTarget = new Map<string, WsFrame<TextMessage>>()
+  private readonly seen = new Set<string>()
   private readonly interactions: ChannelInteractions
   private client?: WSClient
   private pairCode?: string
@@ -80,6 +81,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
 
   async start(): Promise<void> {
     if (this.client) return
+    if (this.starting) return this.starting
     // Memoize the in-flight start: the guard above is checked before the awaits
     // below, so the automatic startup could race 连接/configure, build two
     // WSClient connections, and leave the first socket live and undisconnected —
@@ -194,7 +196,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
   async dispose(): Promise<void> {
     await this.stop()
     this.interactions.cancel()
-    this.listeners.clear(); this.targets.clear(); this.lastTarget.clear()
+    this.listeners.clear(); this.targets.clear(); this.lastTarget.clear(); this.seen.clear()
   }
 
   async sendText(userId: string, text: string, replyToId?: string): Promise<void> {
@@ -280,11 +282,21 @@ export class WecomChannelAdapter implements ChannelAdapter {
       }
     })
     return { qrDataUrl: verificationUrl }
-    // Kept below only as an unreachable compatibility guard for old builds.
-    throw new Error('企业微信扫码创建机器人需要腾讯云或企业内部授权入口；请先在企业微信创建 API 模式智能机器人并选择长连接，再填写 Bot ID 和 Secret')
   }
   async submitCode(): Promise<{ ok: boolean; error?: string }> { return { ok: false, error: '请在企业微信私聊机器人发送配对码' } }
-  async cancelBinding(): Promise<void> { this.clearPairing(); if (this.status.state === 'awaiting-code') this.status = { ...this.status, state: 'idle', code: undefined } }
+  async cancelBinding(): Promise<void> {
+    this.registrationController?.abort()
+    this.registrationController = undefined
+    this.registrationTask = undefined
+    const binding = this.options.persistence.load()
+    if (this.client && binding && !binding.ownerUserId) {
+      this.refreshPairingCode()
+      this.status = { state: 'awaiting-code', connected: this.status.connected, code: this.pairCode }
+      return
+    }
+    this.clearPairing()
+    if (this.status.state === 'awaiting-code') this.status = { state: 'idle', connected: false }
+  }
   async unbind(): Promise<void> {
     await this.stop()
     const removed = await Promise.all([
@@ -320,6 +332,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
       return
     }
     if (userId !== binding.ownerUserId) return
+    if (!extId || !rememberUnique(this.seen, extId)) return
     rememberBounded(this.targets, extId, frame)
     this.lastTarget.set(userId, frame)
     if (this.interactions.accept(text)) return

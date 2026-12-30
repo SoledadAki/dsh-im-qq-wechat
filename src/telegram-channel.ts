@@ -58,6 +58,7 @@ export class TelegramChannelAdapter implements ChannelAdapter {
 
   async start(): Promise<void> {
     if (this.controller) return
+    if (this.starting) return this.starting
     // Memoize the in-flight start.  An unserialized check-then-await let the
     // automatic start race the settings panel's 连接 action: both passed the
     // guard above, both entered poll(), and both shared `cursor` — every update

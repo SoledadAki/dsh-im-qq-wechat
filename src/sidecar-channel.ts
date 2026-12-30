@@ -13,6 +13,8 @@ import type {
   ChannelStatus,
   InboundTextMessage,
 } from './channel.js'
+import { rememberUnique } from './channel.js'
+import { ChannelInteractions } from './channel-interactions.js'
 import { SidecarClient, type SidecarFrame } from './sidecar-client.js'
 import { unsetCredentialBestEffort } from './credentials.js'
 import { splitMessageText } from './editable-stream.js'
@@ -42,26 +44,6 @@ export interface CredentialAccess {
   unset(ref: string): Promise<void>
 }
 
-interface PendingApproval {
-  readonly kind: 'approval'
-  readonly resolve: (outcome: ApprovalOutcome) => void
-  readonly timer: ReturnType<typeof setTimeout>
-  readonly signal?: AbortSignal
-  readonly onAbort?: () => void
-}
-
-interface PendingQuestion {
-  readonly kind: 'question'
-  readonly count: number
-  readonly resolve: (answers: string[]) => void
-  readonly reject: (error: Error) => void
-  readonly timer: ReturnType<typeof setTimeout>
-  readonly signal?: AbortSignal
-  readonly onAbort?: () => void
-}
-
-type PendingInteraction = PendingApproval | PendingQuestion
-
 export interface SidecarChannelOptions {
   readonly kind: ChannelKind
   readonly profileId: string
@@ -84,11 +66,13 @@ export class SidecarChannelAdapter implements ChannelAdapter {
   private readonly client: SidecarClient
   private readonly listeners = new Set<(message: InboundTextMessage) => void>()
   private readonly seen = new Set<string>()
-  private readonly interactions = new Map<string, PendingInteraction>()
+  private readonly interactions: ChannelInteractions
   private status: ChannelStatus = { state: 'idle', connected: false }
   private bindingTaskId: string | undefined
   private qrWaiter: { resolve(value: { qrDataUrl: string }): void; reject(error: Error): void } | undefined
   private started = false
+  private starting: Promise<void> | undefined
+  private generation = 0
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined
   private reconnectAttempts = 0
   private intentionalStop = false
@@ -96,6 +80,11 @@ export class SidecarChannelAdapter implements ChannelAdapter {
 
   constructor(private readonly options: SidecarChannelOptions) {
     this.kind = options.kind
+    this.interactions = new ChannelInteractions(async (text) => {
+      const owner = this.options.persistence.load()?.ownerUserId
+      if (!owner) throw new Error('channel owner mismatch')
+      await this.sendText(owner, text)
+    }, options.interactionTimeoutMs)
     const script = fileURLToPath(new URL(`../sidecar/${options.kind === 'qq' ? 'qq' : 'weixin'}/main.mjs`, import.meta.url))
     this.client = new SidecarClient({
       script,
@@ -116,40 +105,32 @@ export class SidecarChannelAdapter implements ChannelAdapter {
   private handleSidecarExit(error: Error): void {
     this.started = false
     this.cancelBindingState(new Error('通道进程已退出，请重试'))
-    this.cancelInteractions()
+    this.interactions.cancel()
     if (this.intentionalStop) return
     this.status = { ...this.status, connected: false, error: `通道进程已退出：${error.message}` }
     this.scheduleReconnect()
   }
 
   async start(): Promise<void> {
-    if (this.started) {
-      // `stop()` intentionally keeps the sidecar process alive so a later
-      // Connect action can reuse it. Re-start the platform transport instead
-      // of returning early (the old early return made reconnect a no-op).
-      this.intentionalStop = false
-      const binding = this.options.persistence.load()
-      if (binding === undefined) {
-        this.status = { state: 'idle', connected: false }
-        return
-      }
-      const secret = await this.options.credentials.resolve(this.options.secretRef)
-      if (secret === undefined) {
-        this.status = { state: 'idle', connected: false, error: '凭据已丢失，请重新绑定' }
-        return
-      }
-      try {
-        await this.startTransport(binding, secret.value)
-        this.status = { state: 'bound', connected: false, boundUserId: binding.ownerUserId }
-      } finally {
-        secret.value = ''
-      }
-      return
+    if (this.starting) return this.starting
+    const run = this.doStart()
+    this.starting = run
+    try {
+      return await run
+    } finally {
+      if (this.starting === run) this.starting = undefined
     }
+  }
+
+  private async doStart(): Promise<void> {
+    const generation = this.generation
     this.intentionalStop = false
-    await mkdir(this.options.stateDir, { recursive: true })
-    await this.client.start()
-    this.started = true
+    if (!this.started) {
+      await mkdir(this.options.stateDir, { recursive: true })
+      await this.client.start()
+      if (generation !== this.generation || this.intentionalStop) return
+      this.started = true
+    }
     const binding = this.options.persistence.load()
     if (binding === undefined) {
       this.status = { state: 'idle', connected: false }
@@ -157,11 +138,18 @@ export class SidecarChannelAdapter implements ChannelAdapter {
     }
     const secret = await this.options.credentials.resolve(this.options.secretRef)
     if (secret === undefined) {
-      this.status = { state: 'idle', connected: true, error: '凭据已丢失，请重新绑定' }
+      this.status = { state: 'idle', connected: false, error: '凭据已丢失，请重新绑定' }
       return
     }
     try {
+      if (generation !== this.generation || this.intentionalStop) return
       await this.startTransport(binding, secret.value)
+      if (generation !== this.generation || this.intentionalStop) {
+        await this.client.send(this.kind === 'qq' ? 'gateway.stop' : 'monitor.stop', {
+          account_id: binding.accountId,
+        }).catch(() => undefined)
+        return
+      }
       this.status = { state: 'bound', connected: false, boundUserId: binding.ownerUserId }
     } finally {
       secret.value = ''
@@ -169,6 +157,8 @@ export class SidecarChannelAdapter implements ChannelAdapter {
   }
 
   async stop(): Promise<void> {
+    this.generation++
+    this.starting = undefined
     this.intentionalStop = true
     if (this.reconnectTimer !== undefined) {
       clearTimeout(this.reconnectTimer)
@@ -186,7 +176,7 @@ export class SidecarChannelAdapter implements ChannelAdapter {
   async dispose(): Promise<void> {
     await this.stop()
     this.cancelBindingState(new Error('通道已关闭'))
-    this.cancelInteractions()
+    this.interactions.cancel()
     await this.client.stop()
     this.started = false
     this.listeners.clear()
@@ -274,63 +264,14 @@ export class SidecarChannelAdapter implements ChannelAdapter {
     }
   }
 
-  async askApproval(userId: string, prompt: ApprovalPrompt, signal?: AbortSignal): Promise<ApprovalOutcome> {
+  askApproval(userId: string, prompt: ApprovalPrompt, signal?: AbortSignal): Promise<ApprovalOutcome> {
     this.requireOwner(userId)
-    if (signal?.aborted) return 'cancelled'
-    const id = this.interactionId()
-    const timeoutMs = this.options.interactionTimeoutMs ?? 5 * 60_000
-    const answer = new Promise<ApprovalOutcome>((resolve) => {
-      const timer = setTimeout(() => {
-        const pending = this.interactions.get(id)
-        if (pending?.signal !== undefined && pending.onAbort !== undefined) pending.signal.removeEventListener('abort', pending.onAbort)
-        this.interactions.delete(id)
-        resolve('unavailable')
-      }, timeoutMs)
-      const onAbort = () => this.finishInteraction(id, 'cancelled')
-      this.interactions.set(id, { kind: 'approval', resolve, timer, signal, onAbort })
-      signal?.addEventListener('abort', onAbort, { once: true })
-      if (signal?.aborted === true) onAbort()
-    })
-    try {
-      void this.sendText(userId,
-        `需要安全审核 #${id}\n操作：${prompt.toolName}${prompt.reason ? `\n原因：${prompt.reason}` : ''}` +
-        `\n回复 /同意 ${id} 或 /拒绝 ${id}` +
-        `\n（也可用 /approve 或 /reject）`).catch(() => this.finishInteraction(id, 'unavailable'))
-    } catch {
-      this.finishInteraction(id, 'unavailable')
-    }
-    return await answer
+    return this.interactions.askApproval(prompt, signal)
   }
 
-  async askQuestion(userId: string, questions: ReadonlyArray<BridgeQuestion>, signal?: AbortSignal): Promise<string[]> {
+  askQuestion(userId: string, questions: ReadonlyArray<BridgeQuestion>, signal?: AbortSignal): Promise<string[]> {
     this.requireOwner(userId)
-    if (signal?.aborted) throw new Error('用户问题已取消')
-    if (questions.length === 0) return []
-    const id = this.interactionId()
-    const timeoutMs = this.options.interactionTimeoutMs ?? 5 * 60_000
-    const answer = new Promise<string[]>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const pending = this.interactions.get(id)
-        if (pending?.signal !== undefined && pending.onAbort !== undefined) pending.signal.removeEventListener('abort', pending.onAbort)
-        this.interactions.delete(id)
-        reject(new Error('用户问题已超时'))
-      }, timeoutMs)
-      const onAbort = () => this.rejectQuestion(id, new Error('用户问题已取消'))
-      this.interactions.set(id, { kind: 'question', count: questions.length, resolve, reject, timer, signal, onAbort })
-      signal?.addEventListener('abort', onAbort, { once: true })
-      if (signal?.aborted === true) onAbort()
-    })
-    void answer.catch(() => undefined)
-    const rendered = questions.map((question, index) => {
-      const choices = question.options?.map((option) => option.label).join(' / ')
-      return `${index + 1}. ${question.question}${question.detail ? `\n${question.detail}` : ''}${choices ? ` [${choices}]` : ''}`
-    }).join('\n')
-    try {
-      void this.sendText(userId, `问题 ${id}\n${rendered}\n回复 /answer ${id} 答案1 | 答案2`).catch((error) => this.rejectQuestion(id, error instanceof Error ? error : new Error(String(error))))
-    } catch (error) {
-      this.rejectQuestion(id, error instanceof Error ? error : new Error(String(error)))
-    }
-    return await answer
+    return this.interactions.askQuestion(questions, signal)
   }
 
   async startBinding(): Promise<{ qrDataUrl: string }> {
@@ -395,7 +336,7 @@ export class SidecarChannelAdapter implements ChannelAdapter {
       await this.client.send('binding.cancel', { task_id: this.bindingTaskId }).catch(() => undefined)
     }
     this.cancelBindingState(new Error('绑定已取消'))
-    if (this.status.state !== 'bound') this.status = { state: 'idle', connected: this.started }
+    if (this.status.state !== 'bound') this.status = { state: 'idle', connected: false }
   }
 
   async unbind(): Promise<void> {
@@ -414,9 +355,9 @@ export class SidecarChannelAdapter implements ChannelAdapter {
 
   getStatus(): ChannelStatus {
     // The sidecar process can remain alive after credentials disappear or a
-    // binding fails. That process liveness must never be exposed as a platform
-    // connection in the settings UI.
-    if (this.status.state === 'idle' && this.status.error !== undefined) {
+    // binding fails/cancels. That process liveness must never be exposed as a
+    // platform connection in the settings UI.
+    if (this.status.state === 'idle') {
       return { ...this.status, connected: false }
     }
     return { ...this.status }
@@ -453,11 +394,13 @@ export class SidecarChannelAdapter implements ChannelAdapter {
       return
     }
     if (frame.type === 'gateway.ready' || frame.type === 'gateway.resumed' || frame.type === 'monitor.ready') {
+      if (this.intentionalStop) return
       this.reconnectAttempts = 0
-      this.status = { ...this.status, state: 'bound', connected: true }
+      this.status = { ...this.status, state: 'bound', connected: true, error: undefined }
       return
     }
     if (frame.type === 'gateway.failed' || frame.type === 'monitor.failed' || frame.type === 'monitor.paused') {
+      if (this.intentionalStop) return
       this.status = { ...this.status, connected: false, error: String(payload.message || '连接中断') }
       if (frame.type !== 'monitor.paused') this.scheduleReconnect()
       return
@@ -492,7 +435,7 @@ export class SidecarChannelAdapter implements ChannelAdapter {
     } catch (error) {
       await this.options.credentials.unset(this.options.secretRef).catch(() => undefined)
       await this.options.persistence.clear().catch(() => undefined)
-      this.status = { state: 'idle', connected: true, error: '凭据安全保存失败' }
+      this.status = { state: 'idle', connected: false, error: '凭据安全保存失败' }
       this.options.logger.warn(`[${this.kind}] credential handoff failed without logging secret: ${String(error)}`)
     } finally {
       if (this.kind === 'qq') payload.app_secret = ''
@@ -554,10 +497,9 @@ export class SidecarChannelAdapter implements ChannelAdapter {
     const binding = this.options.persistence.load()
     const userId = String(payload.sender_id || '')
     const extId = String(payload.message_id || '')
-    if (binding === undefined || userId !== binding.ownerUserId || !extId || this.seen.has(extId)) return
-    this.remember(extId)
+    if (binding === undefined || userId !== binding.ownerUserId || !extId || !rememberUnique(this.seen, extId)) return
     const text = String(payload.text || '').trim()
-    if (this.acceptInteraction(text)) return
+    if (this.interactions.accept(text)) return
     if (!text) {
       void this.sendText(userId, '当前仅支持文本消息。', extId).catch(() => undefined)
       return
@@ -572,61 +514,6 @@ export class SidecarChannelAdapter implements ChannelAdapter {
     for (const listener of this.listeners) listener(message)
   }
 
-  private acceptInteraction(text: string): boolean {
-    const approval = /^\/(approve|reject|同意|拒绝)\s+([a-f0-9]{8})$/i.exec(text)
-    if (approval !== null) {
-      const decision = approval[1]!.toLowerCase()
-      const id = approval[2]!.toLowerCase()
-      // Only a decision against a live approval is consumed; an unknown id is
-      // handed to the agent instead of disappearing without any reply.
-      if (this.interactions.get(id)?.kind !== 'approval') return false
-      this.finishInteraction(id, decision === 'approve' || decision === '同意' ? 'allowed-once' : 'rejected')
-      return true
-    }
-    const answer = /^\/answer\s+([a-f0-9]{8})\s+([\s\S]+)$/i.exec(text)
-    if (answer !== null) {
-      const id = answer[1]!.toLowerCase()
-      const pending = this.interactions.get(id)
-      if (pending?.kind !== 'question') return false
-      const answers = answer[2]!.split('|').map((item) => item.trim())
-      if (answers.length !== pending.count || answers.some((item) => item === '')) return true
-      clearTimeout(pending.timer)
-      if (pending.signal !== undefined && pending.onAbort !== undefined) pending.signal.removeEventListener('abort', pending.onAbort)
-      this.interactions.delete(id)
-      pending.resolve(answers)
-      return true
-    }
-    return false
-  }
-
-  private finishInteraction(id: string, outcome: ApprovalOutcome): void {
-    const pending = this.interactions.get(id)
-    if (pending?.kind !== 'approval') return
-    clearTimeout(pending.timer)
-    if (pending.signal !== undefined && pending.onAbort !== undefined) pending.signal.removeEventListener('abort', pending.onAbort)
-    this.interactions.delete(id)
-    pending.resolve(outcome)
-  }
-
-  private rejectQuestion(id: string, error: Error): void {
-    const pending = this.interactions.get(id)
-    if (pending?.kind !== 'question') return
-    clearTimeout(pending.timer)
-    if (pending.signal !== undefined && pending.onAbort !== undefined) pending.signal.removeEventListener('abort', pending.onAbort)
-    this.interactions.delete(id)
-    pending.reject(error)
-  }
-
-  private cancelInteractions(): void {
-    for (const [id, pending] of this.interactions) {
-      clearTimeout(pending.timer)
-      if (pending.signal !== undefined && pending.onAbort !== undefined) pending.signal.removeEventListener('abort', pending.onAbort)
-      this.interactions.delete(id)
-      if (pending.kind === 'approval') pending.resolve('cancelled')
-      else pending.reject(new Error('通道已关闭'))
-    }
-  }
-
   private cancelBindingState(error: Error): void {
     this.qrWaiter?.reject(error)
     this.qrWaiter = undefined
@@ -637,14 +524,5 @@ export class SidecarChannelAdapter implements ChannelAdapter {
     const binding = this.options.persistence.load()
     if (binding === undefined || binding.ownerUserId !== userId) throw new Error('channel owner mismatch')
     return binding
-  }
-
-  private interactionId(): string {
-    return randomUUID().replaceAll('-', '').slice(0, 8)
-  }
-
-  private remember(extId: string): void {
-    this.seen.add(extId)
-    while (this.seen.size > 2000) this.seen.delete(this.seen.values().next().value!)
   }
 }

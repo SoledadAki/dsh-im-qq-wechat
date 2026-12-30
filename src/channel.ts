@@ -129,3 +129,19 @@ export function rememberBounded<K, V>(map: Map<K, V>, key: K, value: V, limit = 
     map.delete(oldest.value)
   }
 }
+
+/**
+ * Record a message id in a bounded deduplication set.
+ * Returns `false` when the id was already seen (duplicate redelivery), or
+ * `true` when newly recorded.
+ */
+export function rememberUnique(set: Set<string>, key: string, limit = 2_000): boolean {
+  if (set.has(key)) return false
+  set.add(key)
+  while (set.size > limit) {
+    const oldest = set.keys().next()
+    if (oldest.done === true) break
+    set.delete(oldest.value)
+  }
+  return true
+}

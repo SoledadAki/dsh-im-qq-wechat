@@ -114,8 +114,8 @@ export const BRIDGE_HELP = [
   '/help | /帮助              显示本帮助',
   '',
   '【审核】',
-  '/同意 <编号> 或 /approve <编号>',
-  '/拒绝 <编号> 或 /reject <编号>',
+  '/同意 [编号] 或 /approve [编号]（单条待审可省略编号）',
+  '/拒绝 [编号] 或 /reject [编号]',
   '/answer <编号> 答案1 | 答案2',
   '',
   '以上是全部会被拦截的指令。其他内容——包括以 / 开头的路径——都会原样交给助手。',
@@ -132,4 +132,10 @@ export function formatTokenCount(tokens: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M tokens`
   if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(tokens >= 100_000 ? 0 : 1)}K tokens`
   return `${tokens} tokens`
+}
+
+export function formatDurationMs(ms: number): string {
+  if (ms >= 60_000 && ms % 60_000 === 0) return `${ms / 60_000} 分钟`
+  if (ms >= 1_000 && ms % 1_000 === 0) return `${ms / 1_000} 秒`
+  return `${ms}ms`
 }

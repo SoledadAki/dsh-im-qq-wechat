@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { BRIDGE_HELP, formatTokenCount, parseBridgeCommand } from '../src/commands.js'
+import { BRIDGE_HELP, formatDurationMs, formatTokenCount, parseBridgeCommand } from '../src/commands.js'
 
 test('ordinary chat is not consumed as a control command', () => {
   assert.equal(parseBridgeCommand('帮我制作一个网页'), undefined)
@@ -60,10 +60,13 @@ test('an unrecognised safety level survives parsing so it can be reported', () =
   assert.deepEqual(parseBridgeCommand('/safe full'), { kind: 'safe', preset: 'danger-full-access' })
 })
 
-test('context token counts use compact startup-card labels', () => {
+test('context token counts and timeout durations format cleanly', () => {
   assert.equal(formatTokenCount(1_000_000), '1.0M tokens')
   assert.equal(formatTokenCount(128_000), '128K tokens')
   assert.equal(formatTokenCount(32_768), '32.8K tokens')
+  assert.equal(formatDurationMs(500), '500ms')
+  assert.equal(formatDurationMs(30_000), '30 秒')
+  assert.equal(formatDurationMs(120_000), '2 分钟')
 })
 
 test('help stays concise while compatibility aliases remain accepted', () => {

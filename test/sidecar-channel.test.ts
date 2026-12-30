@@ -82,3 +82,33 @@ test('QQ failed stream finish also sends the final answer as a normal reply', as
   await stream.finish('complete answer')
   assert.deepEqual(sent, ['complete answer'])
 })
+
+test('idle sidecar never reports connected and ignores late ready frames after stop', async () => {
+  const adapter = new SidecarChannelAdapter({
+    kind: 'qq',
+    profileId: 'test',
+    stateDir: '.',
+    secretRef: 'test',
+    credentials: { async resolve() { return undefined }, async set() {}, async unset() {} },
+    persistence: { load: () => ({ accountId: 'bot', ownerUserId: 'owner' }), async save() {}, async clear() {} },
+    logger: { info() {}, warn() {}, error() {} },
+  })
+  ;(adapter as any).started = true
+  ;(adapter as any).client.send = async () => undefined
+  ;(adapter as any).status = { state: 'awaiting-code', connected: false }
+  await adapter.cancelBinding()
+  assert.equal(adapter.getStatus().state, 'idle')
+  assert.equal(adapter.getStatus().connected, false)
+
+  // A transient error clears when a live gateway reports ready.
+  ;(adapter as any).intentionalStop = false
+  ;(adapter as any).status = { state: 'bound', connected: false, boundUserId: 'owner', error: '临时断线' }
+  ;(adapter as any).handleEvent({ type: 'gateway.ready', payload: {} })
+  assert.equal(adapter.getStatus().connected, true)
+  assert.equal(adapter.getStatus().error, undefined)
+
+  // After deliberate stop(), a late ready frame must not flip connected back to true.
+  await adapter.stop()
+  ;(adapter as any).handleEvent({ type: 'gateway.ready', payload: {} })
+  assert.equal(adapter.getStatus().connected, false)
+})

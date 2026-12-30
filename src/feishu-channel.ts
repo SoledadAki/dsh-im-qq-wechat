@@ -1,6 +1,6 @@
 import * as lark from '@larksuiteoapi/node-sdk'
 import type { ApprovalOutcome, ApprovalPrompt, BridgeQuestion, ChannelAdapter, ChannelReplyStream, ChannelStatus, InboundTextMessage } from './channel.js'
-import { rememberBounded } from './channel.js'
+import { rememberBounded, rememberUnique } from './channel.js'
 import { ChannelInteractions } from './channel-interactions.js'
 import { unsetCredentialBestEffort } from './credentials.js'
 import { splitMessageText, truncateMessageText } from './editable-stream.js'
@@ -38,6 +38,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   private readonly listeners = new Set<(message: InboundTextMessage) => void>()
   private readonly targets = new Map<string, FeishuTarget>()
   private readonly lastTarget = new Map<string, FeishuTarget>()
+  private readonly seen = new Set<string>()
   private readonly interactions: ChannelInteractions
   private client?: any
   private ws?: any
@@ -72,6 +73,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
 
   async start(): Promise<void> {
     if (this.ws) return
+    if (this.starting) return this.starting
     // Memoize the in-flight start.  The guard above is checked before the awaits
     // in doStart(), so a second caller (automatic startup racing the panel's
     // 连接, or a re-configure) used to build a second WSClient: the first socket
@@ -162,7 +164,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     this.ws?.close({ force: true }); this.ws = undefined; this.client = undefined
     this.status = { ...this.status, connected: false }
   }
-  async dispose(): Promise<void> { await this.stop(); this.interactions.cancel(); this.listeners.clear(); this.targets.clear(); this.lastTarget.clear() }
+  async dispose(): Promise<void> { await this.stop(); this.interactions.cancel(); this.listeners.clear(); this.targets.clear(); this.lastTarget.clear(); this.seen.clear() }
 
   async sendText(userId: string, text: string, replyToId?: string): Promise<void> {
     this.requireOwner(userId)
@@ -319,8 +321,14 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     this.registrationController?.abort()
     this.registrationController = undefined
     this.registrationTask = undefined
-    this.refreshPairingCode()
-    if (this.status.state === 'awaiting-code') this.status = { state: 'idle', connected: Boolean(this.ws) }
+    const binding = this.options.persistence.load()
+    if (this.ws && binding && !binding.ownerUserId) {
+      this.refreshPairingCode()
+      this.status = { state: 'awaiting-code', connected: true, code: this.pairCode }
+      return
+    }
+    this.clearPairing()
+    if (this.status.state === 'awaiting-code') this.status = { state: 'idle', connected: false }
   }
   async unbind(): Promise<void> {
     await this.stop()
@@ -360,6 +368,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     if (userId !== binding.ownerUserId) return
     if (event.message.chat_type !== 'p2p' && !(event.message.mentions?.length > 0)) return
     const extId = target.messageId
+    if (!rememberUnique(this.seen, extId)) return
     rememberBounded(this.targets, extId, target); this.lastTarget.set(userId, target)
     if (this.interactions.accept(text)) return
     if (!text) { await this.sendText(userId, '当前仅支持文本消息。', extId); return }

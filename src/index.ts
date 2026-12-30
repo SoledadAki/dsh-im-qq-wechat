@@ -31,7 +31,8 @@ import { TelegramChannelAdapter } from './telegram-channel.js'
 import { FeishuChannelAdapter } from './feishu-channel.js'
 import { WecomChannelAdapter } from './wecom-channel.js'
 import { createStateScope, migrateLegacyState, type SettingsFormsLike } from './state-store.js'
-import { BRIDGE_HELP, formatTokenCount, parseBridgeCommand, safetyLabel } from './commands.js'
+import { BRIDGE_HELP, formatDurationMs, formatTokenCount, parseBridgeCommand, safetyLabel } from './commands.js'
+import { redactWorkspacePaths } from './redact.js'
 
 export const name = 'qq-weixin'
 
@@ -263,8 +264,8 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
     return withSettingsLock(async () => {
       const { bindings } = await readSettings()
       bindings[key] = sessionId
-      settingsCache.bindings[key] = sessionId
       await settingsScope.update({ bindings })
+      settingsCache.bindings[key] = sessionId
     })
   }
   function sessionHistory(key: string): string[] {
@@ -309,9 +310,9 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
         : [id, ...existing.filter((item) => item !== id)]
       current.sessions[id] = JSON.stringify(meta)
       current.histories[key] = JSON.stringify(history.slice(0, 30))
+      await settingsScope.update({ sessions: current.sessions, histories: current.histories })
       settingsCache.sessions[id] = current.sessions[id]!
       settingsCache.histories[key] = current.histories[key]!
-      await settingsScope.update({ sessions: current.sessions, histories: current.histories })
     })
   }
   function replaceSessionRecord(key: string, oldId: string | undefined, newId: string, cwd: string, name: string): Promise<void> {
@@ -322,15 +323,10 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
         delete current.sessions[oldId]
         delete current.efforts[oldId]
         delete current.models[oldId]
-        delete settingsCache.sessions[oldId]
-        delete settingsCache.efforts[oldId]
-        delete settingsCache.models[oldId]
       }
       const meta: ManagedSession = { id: newId, name, cwd, createdAt: now, lastUsedAt: now }
       current.sessions[newId] = JSON.stringify(meta)
       current.histories[key] = JSON.stringify([newId, ...sessionHistory(key).filter((id) => id !== oldId && id !== newId)].slice(0, 30))
-      settingsCache.sessions[newId] = current.sessions[newId]!
-      settingsCache.histories[key] = current.histories[key]!
       // `sessions`/`efforts`/`models` lost keys above: a merge-based update would
       // keep the retired session records (and their model/effort overrides) alive.
       await replaceSettings(current)
@@ -384,8 +380,8 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
         return withSettingsLock(async () => {
           const { channels } = await readSettings()
           channels[kind] = JSON.stringify(binding)
-          settingsCache.channels[kind] = channels[kind]!
           await settingsScope.update({ channels })
+          settingsCache.channels[kind] = channels[kind]!
         })
       },
       clear(): Promise<void> {
@@ -479,23 +475,7 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
       } catch { /* Ignore malformed legacy session metadata. */ }
     }
 
-    const variants = new Set<string>()
-    for (const path of paths) {
-      const normalized = path.trim().replace(/\\/g, '/').replace(/\/+$/, '')
-      if (normalized.length < 3) continue
-      variants.add(path)
-      variants.add(normalized)
-      const windows = /^([A-Za-z]):\/(.+)$/.exec(normalized)
-      if (windows) variants.add(`/mnt/${windows[1]!.toLowerCase()}/${windows[2]}`)
-      const wsl = /^\/mnt\/([A-Za-z])\/(.+)$/.exec(normalized)
-      if (wsl) variants.add(`${wsl[1]!.toUpperCase()}:\\${wsl[2]!.replace(/\//g, '\\')}`)
-    }
-
-    let result = text
-    for (const path of [...variants].sort((a, b) => b.length - a.length)) {
-      result = result.split(path).join('当前工作区')
-    }
-    return result
+    return redactWorkspacePaths(text, paths)
   }
 
   /** Apply path redaction to normal and native-streaming responses uniformly. */
@@ -552,8 +532,8 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
     return withSettingsLock(async () => {
       const { workspaces } = await readSettings()
       workspaces[key] = cwd
-      settingsCache.workspaces[key] = cwd
       await settingsScope.update({ workspaces })
+      settingsCache.workspaces[key] = cwd
     })
   }
 
@@ -561,8 +541,8 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
     return withSettingsLock(async () => {
       const { efforts } = await readSettings()
       efforts[sessionId] = effort
-      settingsCache.efforts[sessionId] = effort
       await settingsScope.update({ efforts })
+      settingsCache.efforts[sessionId] = effort
     })
   }
 
@@ -588,8 +568,8 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
     return withSettingsLock(async () => {
       const { models } = await readSettings()
       models[sessionId] = JSON.stringify(selection)
-      settingsCache.models[sessionId] = models[sessionId]!
       await settingsScope.update({ models })
+      settingsCache.models[sessionId] = models[sessionId]!
     })
   }
   async function modelCatalog(): Promise<Array<{ provider: string; providerName: string; id: string; name: string }>> {
@@ -650,13 +630,16 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
   async function controlCommand(
     adapter: ChannelAdapter,
     userId: string,
+    extId: string,
     text: string,
   ): Promise<boolean> {
     const command = parseBridgeCommand(text)
     if (command === undefined) return false
     await settingsReady
     const key = conversationKey(adapter.kind, userId)
-    const send = (value: string) => adapter.sendText(userId, value)
+    // Reply passively to the triggering message so QQ avoids proactive quota,
+    // WeChat retains context_token, and group chats preserve reply threading.
+    const send = (value: string) => adapter.sendText(userId, value, extId)
     const presetId = await resolvePresetId()
     const ensure = async () => {
       const result = await manager.ensure(adapter.kind, userId, presetId, { cwd: activeCwd(key) })
@@ -677,7 +660,7 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
         // answered with "未知命令", which is simply wrong for a valid command.
         const label = command.decision === 'allow' ? '同意' : '拒绝'
         await send(command.id === undefined
-          ? `用法：/${label} <编号>（编号在审核消息里）`
+          ? `当前没有待处理的审核请求。\n用法：/${label} [编号]（编号在审核消息里）`
           : `没有待处理的审核请求 #${command.id}\n可能已处理或已超时。`)
         return true
       }
@@ -784,7 +767,7 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
             : []
           const exactRoute = catalog.filter((item) => `${item.provider}/${item.id}`.toLowerCase() === selector.toLowerCase())
           const short = catalog.filter((item) => item.id.toLowerCase() === selector.toLowerCase() || item.name.toLowerCase() === selector.toLowerCase())
-          const matches = inherited.length ? inherited : exactRoute.length ? exactRoute : current === undefined ? short : []
+          const matches = inherited.length ? inherited : exactRoute.length ? exactRoute : short
           if (matches.length === 1) selected = { provider: matches[0]!.provider, model: matches[0]!.id }
           if (selected === undefined && selector.includes('/')) {
             const slash = selector.indexOf('/')
@@ -913,8 +896,10 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
         }
         // reorder:false keeps the /list numbering the operator just read valid.
         // The workspace moves only now that the switch is known to have worked.
+        ownerBySession.set(result.sessionId, { channel: adapter.kind, userId })
         if (selectedMeta?.cwd !== undefined) await setWorkspace(key, selectedMeta.cwd)
         await recordSession(key, result.sessionId, sessionMeta(result.sessionId)?.cwd ?? activeCwd(key), undefined, { reorder: false })
+        if (previousId !== undefined && previousId !== result.sessionId) await retireSession(previousId)
         const meta = sessionMeta(result.sessionId)
         await send(`已切换会话：${meta?.name ?? result.sessionId.slice(-8)}\n项目：${meta?.cwd ?? activeCwd(key)}`)
         return true
@@ -980,7 +965,7 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
     text: string,
   ): Promise<void> {
     try {
-      if (await controlCommand(adapter, userId, text)) return
+      if (await controlCommand(adapter, userId, extId, text)) return
       await resolvePresetId()
       await settingsReady
       const key = conversationKey(adapter.kind, userId)
@@ -1016,14 +1001,15 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
       if (config.replyTimeoutMs > 0) {
         tracked.timeout = ctx.timeout(() => {
           if (tracked.done) return
+          tracked.done = true
           tracker.remove(extId)
           if (tracked.stream) deliver(() => tracked.stream!.cancel(), 'timeout stream cancel')
-          deliver(() => adapter.sendText(userId, `⏱️ 超时（${config.replyTimeoutMs}ms），任务已放弃`), 'timeout reply')
+          deliver(() => adapter.sendText(userId, `⏱️ 超时（${formatDurationMs(config.replyTimeoutMs)}），任务已放弃`, extId), 'timeout reply')
         }, config.replyTimeoutMs)
       }
     } catch (error) {
       logger.warn(`[qq-weixin] inbound handling failed: ${String(error)}`)
-      deliver(() => adapter.sendText(userId, '⚠️ 处理失败，请稍后再试'), 'inbound error reply')
+      deliver(() => adapter.sendText(userId, '⚠️ 处理失败，请稍后再试', extId), 'inbound error reply')
     }
   }
 
@@ -1102,7 +1088,7 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
       if (adapter !== undefined) {
         const stream = tracked.stream
         if (stream) deliver(() => stream.cancel(), 'failed stream cancel')
-        deliver(() => adapter.sendText(tracked.userId, `⚠️ 回合 ${turn} 出错：${error?.message ?? String(error)}`), 'agent error reply')
+        deliver(() => adapter.sendText(tracked.userId, `⚠️ 回合 ${turn} 出错：${error?.message ?? String(error)}`, tracked.extId), 'agent error reply')
       }
     }
   })
@@ -1165,6 +1151,7 @@ export function apply(ctx: HostCtx, config: PluginConfig): void {
 
   async function rpcDispatch(endpoint: string, payload: any): Promise<RpcResult> {
     try {
+      await settingsReady
       switch (endpoint) {
         case 'status':
           return ok(await statusSnapshot())

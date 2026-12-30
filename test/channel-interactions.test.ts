@@ -42,3 +42,41 @@ test('delivery failure fails closed and answers require the matching id', async 
   assert.deepEqual(await answer, ['workspace'])
   interactions.cancel()
 })
+
+test('single pending approval accepts shorthand without id while multiple approvals require disambiguation', async () => {
+  const sent: string[] = []
+  const interactions = new ChannelInteractions(async (value) => { sent.push(value) })
+  assert.equal(interactions.accept('/同意'), false)
+
+  const single = interactions.askApproval({ toolName: 'bash' })
+  assert.equal(interactions.accept('/同意'), true)
+  assert.equal(await single, 'allowed-once')
+
+  const first = interactions.askApproval({ toolName: 'read' })
+  const second = interactions.askApproval({ toolName: 'write' })
+  const firstId = /#([a-f0-9]{8})/.exec(sent[1]!)![1]!
+  const secondId = /#([a-f0-9]{8})/.exec(sent[2]!)![1]!
+  assert.equal(interactions.accept('/拒绝'), true)
+  assert.match(sent.at(-1)!, new RegExp(`#${firstId}`))
+  assert.match(sent.at(-1)!, new RegExp(`#${secondId}`))
+  assert.equal(interactions.accept(`/同意 ${firstId}`), true)
+  assert.equal(interactions.accept(`/拒绝 ${secondId}`), true)
+  assert.equal(await first, 'allowed-once')
+  assert.equal(await second, 'rejected')
+  interactions.cancel()
+})
+
+test('malformed /answer sends format guidance and keeps the question pending', async () => {
+  const sent: string[] = []
+  const interactions = new ChannelInteractions(async (value) => { sent.push(value) })
+  const pending = interactions.askQuestion([
+    { id: 'q1', question: 'First' },
+    { id: 'q2', question: 'Second' },
+  ])
+  const id = /#([a-f0-9]{8})/.exec(sent[0]!)![1]!
+  assert.equal(interactions.accept(`/answer ${id} only-one`), true)
+  assert.match(sent.at(-1)!, /需要 2 个非空答案/)
+  assert.equal(interactions.accept(`/answer ${id} alpha | beta`), true)
+  assert.deepEqual(await pending, ['alpha', 'beta'])
+  interactions.cancel()
+})
